@@ -5,9 +5,11 @@
 #include <unistd.h>
 #include <thread>
 #include <mutex>
+#include <cstdio>   // for rename()
 using namespace std;
 
-// doubly linked list
+
+
 class Node{
     public:
         string key;
@@ -22,7 +24,7 @@ class Node{
             backptr=NULL;
         }
 };
-//so if i use any variable inside the function i defenitely have to declare them before the function
+
 
 mutex mtx;
 //mutex is just a lock when i call lock_guard mutex myLock(mtx);
@@ -33,26 +35,7 @@ unordered_map<string, Node*> mpp;
 Node* head;     // dummy head and tail for easy accessing
 Node* tail;
 
-
-
-void saveToFile(ofstream &outFile){
-    if (!outFile.is_open()){
-        cout<< "error opening file"<< endl;
-    }
-    else{
-        Node* node=tail->backptr;
-        while(node!=head){
-            outFile << node->key<<" "<<node->value<<endl;
-            node=node->backptr;
-        }
-    }
-}
-
-void saveState(){ // to save data incase of power cuts
-    ofstream outFile("data.txt"); 
-    saveToFile(outFile);
-    outFile.close();
-}
+int N=0;
 
 //declare removeNode before deleteNode
 // remove node from its place
@@ -85,123 +68,414 @@ void LRUCache(int capacity) {
     max_size=capacity;
 }
 
+
+void saveToFile(ofstream &outFile) {
+    if (!outFile.is_open()) {
+        cout << "error opening file" << endl;
+        return;
+    }
+
+    Node* node = tail->backptr;
+
+    while (node != head) {
+        outFile << "$" << node->key.length() << "\r\n";
+        outFile << node->key << "\r\n";
+
+        outFile << "$" << node->value.length() << "\r\n";
+        outFile << node->value << "\r\n";
+
+        node = node->backptr;
+    }
+}
+
+void putInternal(string key, string value) {
+    if (mpp.find(key) == mpp.end()) {
+
+        if (mpp.size() == max_size) {
+            deleteNode(tail->backptr);
+        }
+
+        Node* temp = new Node(key, value);
+
+        mpp.insert({key, temp});
+        placeFront(temp);
+    }
+    else {
+        mpp[key]->value = value;
+
+        removeNode(mpp[key]);
+        placeFront(mpp[key]);
+    }
+}
+
+void deleteInternal(string key) {
+    if (mpp.find(key) != mpp.end()) {
+        deleteNode(mpp[key]);
+    }
+}
+
+// to save data incase of power cut
+void snapshotState() {
+    ofstream tempFile("data.txt.tmp");
+
+    if (!tempFile.is_open()) {
+        cout << "Error opening temporary snapshot file" << endl;
+        return;
+    }
+
+    saveToFile(tempFile);
+    tempFile.close();
+
+    if (rename("data.txt.tmp", "data.txt") != 0) {
+        cout << "Snapshot rename failed" << endl;
+        return;
+    }
+
+    ofstream clearLog("log.aof", ios::trunc);
+    clearLog.close();
+
+    N = 0;
+}
+
+
+void appendLog(string op) {
+    ofstream logFile("log.aof", ios::app);
+
+    if (!logFile.is_open()) {
+        cout << "Error opening log file" << endl;
+        return;
+    }
+
+    logFile << op;
+    logFile.close();
+}
+
+string encodeRESP(vector<string> command) {
+    string result;
+
+    result += "*" + to_string(command.size()) + "\r\n";
+
+    for (string &arg : command) {
+        result += "$" + to_string(arg.length()) + "\r\n";
+        result += arg + "\r\n";
+    }
+
+    return result;
+}
+
+//so if i use any variable inside the function i defenitely have to declare them before the function
+
+
+// ofstream is used to write into the file
+// create file if doesnt exist, truncate file if exists
+
+
 string get(string key) {
-    if(mpp.find(key)==mpp.end()){
+
+    if (mpp.find(key) == mpp.end()) {
         return "not found";
     }
+
     removeNode(mpp[key]);
     placeFront(mpp[key]);
-    saveState();
+
     return mpp[key]->value;
 }
     
 void put(string key, string value) {
-    if(mpp.find(key)==mpp.end()){
-        if(mpp.size()==max_size){
-            deleteNode(tail->backptr);
-        }
-        Node* temp=new Node(key,value);
-        mpp.insert({key,temp});
-            placeFront(temp);
+
+    putInternal(key, value);
+
+    appendLog(
+        encodeRESP({"SET", key, value})
+    );
+
+    N++;
+
+    if (N >= 50) {
+        snapshotState();
     }
-    else{
-        mpp[key]->value=value;
-        removeNode(mpp[key]);
-        placeFront(mpp[key]);
-    }
-    saveState();
 }
 
 string DELETE(string key) {
-    if (mpp.find(key) != mpp.end()) {
-        deleteNode(mpp[key]);
-        saveState();
-        return "OK";
+
+    if (mpp.find(key) == mpp.end()) {
+        return "not found";
     }
-    saveState();
-    return "not found";
+
+    deleteInternal(key);
+
+    appendLog(
+        encodeRESP({"DELETE", key})
+    );
+
+    N++;
+
+    if (N >= 50) {
+        snapshotState();
+    }
+
+    return "OK";
 }
 
+vector<vector<string>> parse(string& buffer) {
+    vector<vector<string>> result;
 
-void handleClient(int clientSocket){
-    // race condition, two threads when accessing a function simultaneously causing weird behavior
-    // just lock shared functions if everything is locked, i.e recv() and send() also, its basically processing one client after another
-    while(true){
-        char buffer[1024]; // raw space to receive bytes into
-        int bytesRead = recv(clientSocket, buffer, 1024, 0);  // fill it, get back how many bytes arrived
+    while (!buffer.empty()) {
 
-        if(bytesRead <= 0){
-                // 0 means client disconnected cleanly, negative means an error
+        vector<string> command;
+        size_t pos = 0;
+
+        if (buffer[pos] != '*') {
+            throw runtime_error("Invalid RESP");
+        }
+
+        pos++;
+
+        size_t end = buffer.find("\r\n", pos);
+
+        if (end == string::npos) {
+            return result; // incomplete
+        }
+
+        int count = stoi(buffer.substr(pos, end - pos));
+        pos = end + 2;
+
+        for (int i = 0; i < count; i++) {
+
+            if (pos >= buffer.size()) {
+                return result; // incomplete
+            }
+
+            if (buffer[pos] != '$') {
+                throw runtime_error("Expected bulk string");
+            }
+
+            pos++;
+
+            end = buffer.find("\r\n", pos);
+
+            if (end == string::npos) {
+                return result; // incomplete
+            }
+
+            int len = stoi(buffer.substr(pos, end - pos));
+            pos = end + 2;
+
+            if (buffer.size() - pos < len + 2) {
+                return result; // incomplete
+            }
+
+            string value = buffer.substr(pos, len);
+            command.push_back(value);
+
+            pos += len;
+
+            if (buffer.substr(pos, 2) != "\r\n") {
+                throw runtime_error("Missing CRLF");
+            }
+
+            pos += 2;
+        }
+
+        result.push_back(command);
+
+        buffer.erase(0, pos);
+    }
+
+    return result;
+}
+
+void handleClient(int clientSocket) {
+    string buffer;
+    char temp[1024];
+
+    while (true) {
+        int bytesRead = recv(clientSocket, temp, sizeof(temp), 0);
+
+        if (bytesRead <= 0) {
+            close(clientSocket);
+            return;
+        }
+
+        buffer.append(temp, bytesRead);
+
+        vector<vector<string>> commands;
+    try {
+        commands = parse(buffer);
+    } catch (const exception& e) {
+        string response = "Error: malformed RESP input\r\n";
+        send(clientSocket, response.c_str(), response.length(), 0);
+        close(clientSocket);
+        return;
+    }
+
+        for (auto& vec : commands) {
+            if (vec.empty()) continue;
+
+            string function, key, val, response;
+            function = vec[0];
+
+            // Don't access vec[1] unless it exists
+            if (vec.size() >= 2)
+                key = vec[1];
+
+            if (function == "SET") {
+                if (vec.size() == 3) {
+                    val = vec[2];
+
+                    {
+                        lock_guard<mutex> myLock(mtx);
+                        put(key, val);
+                    }
+
+                    response = "OK";
+                }
+                else {
+                    response = "Error: SET requires a value";
+                }
+
+                send(clientSocket, response.c_str(), response.length(), 0);
+            }
+
+            else if (function == "GET") {
+                if (vec.size() != 2) {
+                    response = "Error: GET requires a key";
+                }
+                else {
+                    lock_guard<mutex> myLock(mtx);
+                    response = get(key);
+                }
+
+                send(clientSocket, response.c_str(), response.length(), 0);
+            }
+
+            else if (function == "DELETE") {
+                if (vec.size() != 2) {
+                    response = "Error: DELETE requires a key";
+                }
+                else {
+                    lock_guard<mutex> myLock(mtx);
+                    response = DELETE(key);
+                }
+
+                send(clientSocket, response.c_str(), response.length(), 0);
+            }
+
+            else if (function == "EXIT") {
+                response = "Goodbye";
+                send(clientSocket, response.c_str(), response.length(), 0);
+
                 close(clientSocket);
                 return;
-        }
-        string command(buffer,bytesRead); // only read whats sent, conver char array into string 
-        stringstream ss(command);
-        string function, key, val,response;
-        ss >> function >> key;
+            }
 
-        if (function == "SET") {            
-            if(ss >> val){
-                {
-                    lock_guard <mutex> myLock(mtx);
-                    put(key, val);
-                }
-                response="OK";
-            }
             else {
-                response = "Error: SET requires a value";
+                response = "Unknown command";
+                send(clientSocket, response.c_str(), response.length(), 0);
             }
-            send(clientSocket,response.c_str(),response.length(),0); // c_str returns pointer to the string
-        } 
-        else if (function == "GET") {
-            {
-                lock_guard <mutex> myLock(mtx);
-                response=get(key);
-            }
-            send(clientSocket,response.c_str(),response.length(),0);
-        } 
-        else if (function == "DELETE") {
-            {
-                lock_guard <mutex> myLock(mtx);
-                response=DELETE(key);
-            }
-            send(clientSocket,response.c_str(),response.length(),0);
-        } 
-        else if (function == "EXIT") {
-            response = "Goodbye";
-            send(clientSocket, response.c_str(), response.length(), 0);
-            break;
-        }
-        else {
-            response="Unknown command";
-            send(clientSocket,response.c_str(),response.length(),0);
         }
     }
+
     close(clientSocket);
 }
 
-void loadFromFile(ifstream &inFile){
-    //checks if file exists and opened successfully
-    if(inFile.is_open()){
-        string line;
-        //reads line by lline until EOF
-        while(getline(inFile,line)){
-            stringstream sss(line);
-            string name,data;
-            if(sss >>name >> data){
-                put(name,data);
-            }
+bool readBulkString(ifstream &inFile, string &result) {
+
+    string line;
+
+    if (!getline(inFile, line)) {
+        return false;
+    }
+
+    if (!line.empty() && line.back() == '\r') {
+        line.pop_back();
+    }
+
+    if (line.empty() || line[0] != '$') {
+        return false;
+    }
+
+    int len = stoi(line.substr(1));
+
+    result.resize(len);
+
+    inFile.read(&result[0], len);
+
+    if (inFile.gcount() != len) {
+        return false;
+    }
+
+    // consume \r\n
+    char crlf[2];
+
+    inFile.read(crlf, 2);
+
+    if (crlf[0] != '\r' || crlf[1] != '\n') {
+        return false;
+    }
+
+    return true;
+}
+
+
+void loadFromFile(ifstream &inFile) {
+
+    string key, value;
+
+    while (true) {
+
+        if (!readBulkString(inFile, key)) {
+            break;
+        }
+
+        if (!readBulkString(inFile, value)) {
+            break;
+        }
+
+        putInternal(key, value);
+    }
+}
+
+void replayLog(ifstream &logFile) {
+    string buffer(
+        (istreambuf_iterator<char>(logFile)),
+        istreambuf_iterator<char>()
+    );
+
+    vector<vector<string>> commands = parse(buffer);
+
+    for (auto &command : commands) {
+        if (command.empty())
+            continue;
+
+        if (command[0] == "SET" && command.size() == 3) {
+            putInternal(command[1], command[2]);
+        }
+        else if (command[0] == "DELETE" && command.size() == 2) {
+            deleteInternal(command[1]);
         }
     }
 }
+
 
 int main(){
     LRUCache(100);
 
     // ifstream is used to read from file
-    ifstream inFile("data.txt");
-    loadFromFile(inFile);
-    inFile.close();
+    ifstream snapshotFile("data.txt");
+
+    if (snapshotFile.is_open()) {
+        loadFromFile(snapshotFile);
+        snapshotFile.close();
+    }
+
+    ifstream logFile("log.aof");
+
+    if (logFile.is_open()) {
+        replayLog(logFile);
+        logFile.close();
+    }
 
     int server_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (server_fd < 0) {
@@ -246,9 +520,7 @@ int main(){
         t.detach(); // handleClient now runs independantly
     }
     
-    // ofstream is used to write into the file
-    //the map contains all the values from previous times the code is executed
-    // create file if doesnt exist, truncate file if exists
+    
 
     close(server_fd);
     return 0;
