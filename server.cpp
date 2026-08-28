@@ -170,6 +170,7 @@ string encodeRESP(vector<string> command) {
 // create file if doesnt exist, truncate file if exists
 
 
+
 string get(string key) {
 
     if (mpp.find(key) == mpp.end()) {
@@ -505,12 +506,11 @@ int main(){
 
     sockaddr_in clientAddress; 
     socklen_t clientaddlen=sizeof(clientAddress);
-
+    
     while(true){
-        // When a client connects, the OS writes into that memory itself, filling in the connecting client's actual IP address and port. 
-        // That's why you pass a pointer instead of the struct directly accept() needs to modify your variable in place.
+        // When a client connect client's actual IP address and port are filled in. That's why you pass a pointer.
         // so you one by one assign sockets to clients and then through threading process them all at a time
-        // Assigning = one door, one person let in at a time. Serving = many separate rooms, all occupied and active simultaneously.
+        // Assigning = one door, one person let in at a time. Serving = many tables, all occupied and active simultaneously.
         int clientSocket=accept(server_fd, (sockaddr*)&clientAddress,&clientaddlen);
         if (clientSocket < 0) {
             cout << "Accept failed\n";
