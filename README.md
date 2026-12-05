@@ -1,8 +1,7 @@
 
 # Mini-Redis: In-Memory Cache Server in C++
 
-A key-value cache server built from scratch in C++, implementing the same core ideas behind
-real systems like Redis and Memcached — an in-memory store, LRU eviction, TCP networking,
+A key-value cache server built in C++, implementing core ideas behind Redis and Memcached — in-memory store, LRU eviction, TCP networking,
 RESP protocol parsing, crash-safe persistence, and concurrent client handling.
 
 ## What it does
