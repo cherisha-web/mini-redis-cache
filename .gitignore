@@ -1,6 +1,4 @@
 cache
 main
 data.txt
-results.csv
-__pycache__/
-*.pyc
+
