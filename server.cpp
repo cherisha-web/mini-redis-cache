@@ -204,7 +204,9 @@ void deleteInternal(string key) { //deletes from map and DLL
 
 // to save data incase of power cut, every 50 operations we take a snapshot of the current state of the cache and save it to a file, and clear the log file
 void snapshotState() {
-    ofstream tempFile("data.txt.tmp");
+    ofstream tempFile("data.txt.tmp"); 
+    /* we choose to write into a temporary file first because while we write into data.txt directly if there is a crash we would lose the cache before 
+    snapshot and despite having the log we can't accurately rebuild the cache */
 
     if (!tempFile.is_open()) {
         cout << "Error opening temporary snapshot file" << endl;
