@@ -68,6 +68,113 @@ mutex mtx;
 //it gets locked and gets unlocked when it comes out of the bracket, thats why use bracket
 
 
+void putInternal(string key, string value) { //inserts into map and DLL
+    if (mpp.find(key) == mpp.end()) {
+
+        if (mpp.size() == max_size) {
+            deleteNode(tail->backptr);
+        }
+
+        Node* temp = new Node(key, value);
+
+        mpp.insert({key, temp});
+        placeFront(temp);
+    }
+    else {
+        mpp[key]->value = value;
+
+        removeNode(mpp[key]);
+        placeFront(mpp[key]);
+    }
+}
+
+void deleteInternal(string key) { //deletes from map and DLL
+    if (mpp.find(key) != mpp.end()) {
+        deleteNode(mpp[key]);
+    }
+}
+
+vector<vector<string>> parse(string& buffer) { // parses the RESP formatted string into a vector of commands, where each command is a vector of strings
+    vector<vector<string>> result;
+
+    while (!buffer.empty()) {
+
+        vector<string> command;
+        size_t pos = 0;
+
+        if (buffer[pos] != '*') {
+            throw runtime_error("Invalid RESP");
+        }
+
+        pos++;
+
+        size_t end = buffer.find("\r\n", pos);
+
+        if (end == string::npos) {
+            return result; // incomplete
+        }
+
+        int count = stoi(buffer.substr(pos, end - pos));
+        pos = end + 2;
+
+        for (int i = 0; i < count; i++) {
+
+            if (pos >= buffer.size()) {
+                return result; // incomplete
+            }
+
+            if (buffer[pos] != '$') {
+                throw runtime_error("Expected bulk string");
+            }
+
+            pos++;
+
+            end = buffer.find("\r\n", pos);
+
+            if (end == string::npos) {
+                return result; // incomplete
+            }
+
+            int len = stoi(buffer.substr(pos, end - pos));
+            pos = end + 2;
+
+            if (buffer.size() - pos < len + 2) {
+                return result; // incomplete
+            }
+
+            string value = buffer.substr(pos, len);
+            command.push_back(value);
+
+            pos += len;
+
+            if (buffer.substr(pos, 2) != "\r\n") {
+                throw runtime_error("Missing CRLF");
+            }
+
+            pos += 2;
+        }
+
+        result.push_back(command);
+
+        buffer.erase(0, pos);
+    }
+
+    return result;
+}
+
+string encodeRESP(vector<string> command) { // encodes the command into RESP format for saving into the log file
+    string result;
+
+    result += "*" + to_string(command.size()) + "\r\n";
+
+    for (string &arg : command) {
+        result += "$" + to_string(arg.length()) + "\r\n";
+        result += arg + "\r\n";
+    }
+
+    return result;
+}
+
 void saveToFile(ofstream &outFile) { // saves the current state of the DLL {LRU to MRU} to a file in RESP format once every 50 operations
     if (!outFile.is_open()) {
         cout << "error opening file" << endl;
@@ -161,6 +268,13 @@ void replayLog(ifstream &logFile) {
         else if (command[0] == "DELETE" && command.size() == 2) {
             deleteInternal(command[1]);
         }
+        else if (command[0] == "GET" && command.size() == 2) {
+            // replaying a GET only refreshes recency
+            if (mpp.find(command[1]) != mpp.end()) {
+                removeNode(mpp[command[1]]);
+                placeFront(mpp[command[1]]);
+            }
+        }
     }
 }
 
@@ -176,37 +290,9 @@ void appendLog(string op) { // to save into the log file in case of power cut, w
     logFile.close();
 }
 
-void putInternal(string key, string value) { //inserts into map and DLL
-    if (mpp.find(key) == mpp.end()) {
-
-        if (mpp.size() == max_size) {
-            deleteNode(tail->backptr);
-        }
-
-        Node* temp = new Node(key, value);
-
-        mpp.insert({key, temp});
-        placeFront(temp);
-    }
-    else {
-        mpp[key]->value = value;
-
-        removeNode(mpp[key]);
-        placeFront(mpp[key]);
-    }
-}
-
-void deleteInternal(string key) { //deletes from map and DLL
-    if (mpp.find(key) != mpp.end()) {
-        deleteNode(mpp[key]);
-    }
-}
-
 // to save data incase of power cut, every 50 operations we take a snapshot of the current state of the cache and save it to a file, and clear the log file
 void snapshotState() {
-    ofstream tempFile("data.txt.tmp"); 
-    /* we choose to write into a temporary file first because while we write into data.txt directly if there is a crash we would lose the cache before 
-    snapshot and despite having the log we can't accurately rebuild the cache */
+    ofstream tempFile("data.txt.tmp");
 
     if (!tempFile.is_open()) {
         cout << "Error opening temporary snapshot file" << endl;
@@ -227,87 +313,6 @@ void snapshotState() {
     N = 0;
 }
 
-
-string encodeRESP(vector<string> command) { // encodes the command into RESP format for saving into the log file
-    string result;
-
-    result += "*" + to_string(command.size()) + "\r\n";
-
-    for (string &arg : command) {
-        result += "$" + to_string(arg.length()) + "\r\n";
-        result += arg + "\r\n";
-    }
-
-    return result;
-}
-
-vector<vector<string>> parse(string& buffer) { // parses the RESP formatted string into a vector of commands, where each command is a vector of strings
-    vector<vector<string>> result;
-
-    while (!buffer.empty()) {
-
-        vector<string> command;
-        size_t pos = 0;
-
-        if (buffer[pos] != '*') {
-            throw runtime_error("Invalid RESP");
-        }
-
-        pos++;
-
-        size_t end = buffer.find("\r\n", pos);
-
-        if (end == string::npos) {
-            return result; // incomplete
-        }
-
-        int count = stoi(buffer.substr(pos, end - pos));
-        pos = end + 2;
-
-        for (int i = 0; i < count; i++) {
-
-            if (pos >= buffer.size()) {
-                return result; // incomplete
-            }
-
-            if (buffer[pos] != '$') {
-                throw runtime_error("Expected bulk string");
-            }
-
-            pos++;
-
-            end = buffer.find("\r\n", pos);
-
-            if (end == string::npos) {
-                return result; // incomplete
-            }
-
-            int len = stoi(buffer.substr(pos, end - pos));
-            pos = end + 2;
-
-            if (buffer.size() - pos < len + 2) {
-                return result; // incomplete
-            }
-
-            string value = buffer.substr(pos, len);
-            command.push_back(value);
-
-            pos += len;
-
-            if (buffer.substr(pos, 2) != "\r\n") {
-                throw runtime_error("Missing CRLF");
-            }
-
-            pos += 2;
-        }
-
-        result.push_back(command);
-
-        buffer.erase(0, pos);
-    }
-
-    return result;
-}
 //so if i use any variable inside the function i defenitely have to declare them before the function
 
 
@@ -319,6 +324,16 @@ string get(string key) {
 
     removeNode(mpp[key]);
     placeFront(mpp[key]);
+
+    appendLog(
+        encodeRESP({"GET", key})
+    );
+
+    N++;
+
+    if (N >= 50) {
+        snapshotState();
+    }
 
     return mpp[key]->value;
 }
