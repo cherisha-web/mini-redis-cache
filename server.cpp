@@ -6,9 +6,8 @@
 #include <thread>
 #include <mutex>
 #include <cstdio>   // for rename()
+
 using namespace std;
-
-
 
 class Node{
     public:
@@ -24,11 +23,6 @@ class Node{
             backptr=NULL;
         }
 };
-
-
-mutex mtx;
-//mutex is just a lock when i call lock_guard mutex myLock(mtx);
-//it gets locked and gets unlocked when it comes out of the bracket, thats why use bracket
 
 int max_size;
 unordered_map<string, Node*> mpp;
@@ -69,7 +63,12 @@ void LRUCache(int capacity) {
 }
 
 
-void saveToFile(ofstream &outFile) {
+mutex mtx;
+//mutex is just a lock when i call lock_guard mutex myLock(mtx);
+//it gets locked and gets unlocked when it comes out of the bracket, thats why use bracket
+
+
+void saveToFile(ofstream &outFile) { // saves the current state of the DLL {LRU to MRU} to a file in RESP format once every 50 operations
     if (!outFile.is_open()) {
         cout << "error opening file" << endl;
         return;
@@ -88,7 +87,96 @@ void saveToFile(ofstream &outFile) {
     }
 }
 
-void putInternal(string key, string value) {
+bool readComponent(ifstream &inFile, string &result) { // reads a single component {key, value} from the file and returns true if successful, false otherwise
+
+    string line;
+
+    if (!getline(inFile, line)) {
+        return false;
+    }
+
+    if (!line.empty() && line.back() == '\r') {
+        line.pop_back(); // Remove the trailing '\r' character if present
+    }
+
+    if (line.empty() || line[0] != '$') {
+        return false;
+    }
+
+    int len = stoi(line.substr(1)); //substr syntax is substr(start_index, length) and here we are taking the substring from index 1 to the end of the string to remove the '$' character and convert it to an integer using stoi.
+    result.resize(len);
+
+    inFile.read(&result[0], len); //write the next <len> characters directly into the string from the file
+
+    if (inFile.gcount() != len) { 
+        return false;
+    }
+
+    // consume \r\n
+    char crlf[2];
+
+    inFile.read(crlf, 2);
+
+    if (crlf[0] != '\r' || crlf[1] != '\n') {
+        return false;
+    }
+
+    return true;
+}
+
+
+void loadFromFile(ifstream &inFile) { //reconstructs the cache from the file by reading key-value pairs and inserting them into the cache using put Internal function
+
+    string key, value;
+
+    while (true) {
+
+        if (!readComponent(inFile, key)) {
+            break;
+        }
+
+        if (!readComponent(inFile, value)) {
+            break;
+        }
+
+        putInternal(key, value);
+    }
+}
+
+void replayLog(ifstream &logFile) { 
+    string buffer(
+        (istreambuf_iterator<char>(logFile)),
+        istreambuf_iterator<char>()
+    );
+
+    vector<vector<string>> commands = parse(buffer);
+
+    for (auto &command : commands) {
+        if (command.empty())
+            continue;
+
+        if (command[0] == "SET" && command.size() == 3) {
+            putInternal(command[1], command[2]);
+        }
+        else if (command[0] == "DELETE" && command.size() == 2) {
+            deleteInternal(command[1]);
+        }
+    }
+}
+
+void appendLog(string op) { // to save into the log file in case of power cut, we append the operation to the log file
+    ofstream logFile("log.aof", ios::app);
+
+    if (!logFile.is_open()) {
+        cout << "Error opening log file" << endl;
+        return;
+    }
+
+    logFile << op;
+    logFile.close();
+}
+
+void putInternal(string key, string value) { //inserts into map and DLL
     if (mpp.find(key) == mpp.end()) {
 
         if (mpp.size() == max_size) {
@@ -108,13 +196,13 @@ void putInternal(string key, string value) {
     }
 }
 
-void deleteInternal(string key) {
+void deleteInternal(string key) { //deletes from map and DLL
     if (mpp.find(key) != mpp.end()) {
         deleteNode(mpp[key]);
     }
 }
 
-// to save data incase of power cut
+// to save data incase of power cut, every 50 operations we take a snapshot of the current state of the cache and save it to a file, and clear the log file
 void snapshotState() {
     ofstream tempFile("data.txt.tmp");
 
@@ -131,26 +219,14 @@ void snapshotState() {
         return;
     }
 
-    ofstream clearLog("log.aof", ios::trunc);
-    clearLog.close();
+    ofstream clearLog("log.aof", ios::trunc);// Open the log file in truncate mode to clear its contents
+    clearLog.close();// Clear the log file
 
     N = 0;
 }
 
 
-void appendLog(string op) {
-    ofstream logFile("log.aof", ios::app);
-
-    if (!logFile.is_open()) {
-        cout << "Error opening log file" << endl;
-        return;
-    }
-
-    logFile << op;
-    logFile.close();
-}
-
-string encodeRESP(vector<string> command) {
+string encodeRESP(vector<string> command) { // encodes the command into RESP format for saving into the log file
     string result;
 
     result += "*" + to_string(command.size()) + "\r\n";
@@ -163,63 +239,7 @@ string encodeRESP(vector<string> command) {
     return result;
 }
 
-//so if i use any variable inside the function i defenitely have to declare them before the function
-
-
-// ofstream is used to write into the file
-// create file if doesnt exist, truncate file if exists
-
-
-
-string get(string key) {
-
-    if (mpp.find(key) == mpp.end()) {
-        return "not found";
-    }
-
-    removeNode(mpp[key]);
-    placeFront(mpp[key]);
-
-    return mpp[key]->value;
-}
-    
-void put(string key, string value) {
-
-    putInternal(key, value);
-
-    appendLog(
-        encodeRESP({"SET", key, value})
-    );
-
-    N++;
-
-    if (N >= 50) {
-        snapshotState();
-    }
-}
-
-string DELETE(string key) {
-
-    if (mpp.find(key) == mpp.end()) {
-        return "not found";
-    }
-
-    deleteInternal(key);
-
-    appendLog(
-        encodeRESP({"DELETE", key})
-    );
-
-    N++;
-
-    if (N >= 50) {
-        snapshotState();
-    }
-
-    return "OK";
-}
-
-vector<vector<string>> parse(string& buffer) {
+vector<vector<string>> parse(string& buffer) { // parses the RESP formatted string into a vector of commands, where each command is a vector of strings
     vector<vector<string>> result;
 
     while (!buffer.empty()) {
@@ -286,6 +306,58 @@ vector<vector<string>> parse(string& buffer) {
 
     return result;
 }
+//so if i use any variable inside the function i defenitely have to declare them before the function
+
+
+string get(string key) { 
+
+    if (mpp.find(key) == mpp.end()) {
+        return "not found";
+    }
+
+    removeNode(mpp[key]);
+    placeFront(mpp[key]);
+
+    return mpp[key]->value;
+}
+    
+void put(string key, string value) {
+
+    putInternal(key, value);
+
+    appendLog(
+        encodeRESP({"SET", key, value})
+    );
+
+    N++;
+
+    if (N >= 50) {
+        snapshotState();
+    }
+}
+
+string DELETE(string key) {
+
+    if (mpp.find(key) == mpp.end()) {
+        return "not found";
+    }
+
+    deleteInternal(key);
+
+    appendLog(
+        encodeRESP({"DELETE", key})
+    );
+
+    N++;
+
+    if (N >= 50) {
+        snapshotState();
+    }
+
+    return "OK";
+}
+
+
 
 void handleClient(int clientSocket) {
     string buffer;
@@ -381,83 +453,7 @@ void handleClient(int clientSocket) {
     close(clientSocket);
 }
 
-bool readBulkString(ifstream &inFile, string &result) {
 
-    string line;
-
-    if (!getline(inFile, line)) {
-        return false;
-    }
-
-    if (!line.empty() && line.back() == '\r') {
-        line.pop_back();
-    }
-
-    if (line.empty() || line[0] != '$') {
-        return false;
-    }
-
-    int len = stoi(line.substr(1));
-
-    result.resize(len);
-
-    inFile.read(&result[0], len);
-
-    if (inFile.gcount() != len) {
-        return false;
-    }
-
-    // consume \r\n
-    char crlf[2];
-
-    inFile.read(crlf, 2);
-
-    if (crlf[0] != '\r' || crlf[1] != '\n') {
-        return false;
-    }
-
-    return true;
-}
-
-
-void loadFromFile(ifstream &inFile) {
-
-    string key, value;
-
-    while (true) {
-
-        if (!readBulkString(inFile, key)) {
-            break;
-        }
-
-        if (!readBulkString(inFile, value)) {
-            break;
-        }
-
-        putInternal(key, value);
-    }
-}
-
-void replayLog(ifstream &logFile) {
-    string buffer(
-        (istreambuf_iterator<char>(logFile)),
-        istreambuf_iterator<char>()
-    );
-
-    vector<vector<string>> commands = parse(buffer);
-
-    for (auto &command : commands) {
-        if (command.empty())
-            continue;
-
-        if (command[0] == "SET" && command.size() == 3) {
-            putInternal(command[1], command[2]);
-        }
-        else if (command[0] == "DELETE" && command.size() == 2) {
-            deleteInternal(command[1]);
-        }
-    }
-}
 
 
 int main(){
@@ -467,14 +463,14 @@ int main(){
     ifstream snapshotFile("data.txt");
 
     if (snapshotFile.is_open()) {
-        loadFromFile(snapshotFile);
+        loadFromFile(snapshotFile); // constructs the cache from at the last snapshot
         snapshotFile.close();
     }
 
     ifstream logFile("log.aof");
 
     if (logFile.is_open()) {
-        replayLog(logFile);
+        replayLog(logFile); // replays operations past snapshot on the cache
         logFile.close();
     }
 
@@ -500,17 +496,14 @@ int main(){
         cout << "Listen failed\n";
         return 1;
     }
-    //a client can start connecting (the TCP handshake) before your program calls accept(). 
-    //The OS holds those half-finished, not-yet-accepted connections in a queue that's what the 5 controls, how many can be waiting at once before the OS starts rejecting new ones. 
-    //accept() is you, at your desk, calling the next person in line.
+   
 
     sockaddr_in clientAddress; 
-    socklen_t clientaddlen=sizeof(clientAddress);
     
     while(true){
         // When a client connect client's actual IP address and port are filled in. That's why you pass a pointer.
         // so you one by one assign sockets to clients and then through threading process them all at a time
-        // Assigning = one door, one person let in at a time. Serving = many tables, all occupied and active simultaneously.
+        socklen_t clientaddlen=sizeof(clientAddress);
         int clientSocket=accept(server_fd, (sockaddr*)&clientAddress,&clientaddlen);
         if (clientSocket < 0) {
             cout << "Accept failed\n";
@@ -525,4 +518,3 @@ int main(){
     close(server_fd);
     return 0;
 }
-
