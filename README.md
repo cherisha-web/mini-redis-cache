@@ -26,18 +26,16 @@ restarts and hard crashes.
 ## Architecture
 
 ```
-Client
-   |
-TCP Socket (RESP protocol)
+TCP Socket (RESP protocol) - Client
    |
 Server
    |
-+------------------------+
-| HashMap<Key, Iterator> |  --> O(1) lookup
-| Doubly Linked List     |  --> tracks MRU/LRU order
-+------------------------+
++----------------------------------+
+| HashMap<Key, Pointer>            |  --> O(1) lookup
+| Doubly Linked List <Key,value    |  --> tracks MRU/LRU order
++----------------------------------+
    |
-log.aof (append-only log) --> data.txt (periodic snapshot)
+log.aof (append-only log) --> data.txt (periodic snapshot) 
 ```
 
 - The hash map stores an **iterator** into the linked list, not the value directly — this is
