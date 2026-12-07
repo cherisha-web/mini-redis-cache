@@ -1,4 +1,7 @@
 cache
 main
 data.txt
-
+lru
+results.csv
+log.aof
+data.txt.tmp
