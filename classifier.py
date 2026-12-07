@@ -1,25 +1,6 @@
 import csv
 from collections import defaultdict
-import time
 
-def run_all(tag="single", csv_path="results.csv"):
-    rows = []
-    for name, command, expected in TESTS:
-        row = run_test(name, command, expected)
-        row["timestamp"] = time.strftime("%Y-%m-%d %H:%M:%S")
-        row["concurrent"] = (tag == "concurrent")
-        rows.append(row)
-    # append to CSV
-    with open(csv_path, "a", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=rows[0].keys())
-        if f.tell() == 0:
-            w.writeheader()
-        w.writerows(rows)
-    return rows
-
-if __name__ == "__main__":
-    run_all()
-    
 def classify(csv_path="results.csv"):
     """Read rows, re-run counts, label each test_name."""
     rows = list(csv.DictReader(open(csv_path)))
