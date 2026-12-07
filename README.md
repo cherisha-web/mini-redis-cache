@@ -58,14 +58,16 @@ log.aof (append-only log) --> data.txt (periodic snapshot)
 ## Build & run
 
 ```bash
-g++ -std=c++17 -pthread -o cache server.cpp
-./cache
+g++ -std=c++17 -pthread -o lru server.cpp
+./lru
 ```
 
-## Testing
+The server listens on port 5000. It loads `data.txt` (snapshot) and replays `log.aof` on startup.
+
+## Quick manual test
 
 The server speaks RESP, not plain text, so testing with raw `nc` requires hand-typing RESP
-byte sequences — impractical and error-prone. `test_client.py` is a minimal Python script that
+byte sequences, which is impractical and error-prone. `test_client.py` is a minimal Python script that
 encodes commands into RESP and sends them over a real TCP socket:
 
 ```bash
@@ -89,9 +91,48 @@ send_command("SET", "greeting", "hello world")
 send_command("GET", "greeting")
 ```
 
-Because the protocol is language-agnostic — the server only cares about the bytes it receives,
-not what produced them — a Python client talking to a C++ server works exactly the way a real
+Because the protocol is language-agnostic (the server only cares about the bytes it receives,
+not what produced them), a Python client talking to a C++ server works exactly the way a real
 Redis client would.
+
+## Automated test & failure analysis
+
+`mini_redis_tests.py` runs 10 tests against the real server and classifies every failure by
+likely cause. Build the server first (`-o lru`, as above), then:
+
+```bash
+python3 mini_redis_tests.py                # normal run
+python3 mini_redis_tests.py --seed-flaky   # adds a deliberately flaky test (shared socket)
+python3 mini_redis_tests.py --kill-mid     # kills the server before one run -> "not executed"
+```
+
+**How it works**
+
+- Each test runs 5 times, each time against a fresh server started in a temp folder, so
+  `data.txt` and `log.aof` never leak between runs.
+- Expected values come from the definition of an LRU cache, not from the server's own output.
+- Every run is saved as a row in `results.csv`: test, run, input, expected, actual, status,
+  timestamp, network, concurrent, error.
+
+**Tests**
+
+| Group                    | Tests                                                                                         |
+|--------------------------|-----------------------------------------------------------------------------------------------|
+| Core / LRU / persistence | `set_get`, `delete`, `lru_eviction`, `lru_get_refreshes`, `persist_kill9`, `persist_snapshot` |
+| Bad input                | `unknown_command`, `wrong_arg_count`, `malformed_resp`                                        |
+| Concurrency              | `concurrent_sets`                                                                             |
+
+**Classification rules**
+
+| Observation                                  | Label                         |
+|----------------------------------------------|-------------------------------|
+| Bad input, server returns the expected error | Bad input (handled correctly) |
+| Valid input, fails every run                 | Backend bug                   |
+| Valid input, fails only some runs            | Flaky                         |
+| Server unreachable                           | Not executed                  |
+
+The classifier only sees pass/fail, so it cannot tell a wrong assertion in a test from a real
+server bug. Always compare `expected` and `actual` in `results.csv` before trusting a label.
 
 ## Crash Recovery / Durability
 
