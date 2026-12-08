@@ -10,7 +10,7 @@ jobs:
       - name: Build
         run: g++ -std=c++17 -pthread -o lru server.cpp
       - name: Run test suite
-        run: python3 mini_redis_tests.py --seed-flaky
+        run: python3 mini_redis_tests.py --kill-mid    
       - name: Save results
         if: always()
         uses: actions/upload-artifact@v4
