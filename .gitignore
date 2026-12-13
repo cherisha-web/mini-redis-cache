@@ -5,3 +5,5 @@ lru
 results.csv
 log.aof
 data.txt.tmp
+*.bak
+__pycache__/
