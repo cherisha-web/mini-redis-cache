@@ -1,6 +1,6 @@
 """
 Mini-Redis Test Assistant (Streamlit)
-pip install streamlit pandas anthropic
+pip install streamlit pandas google-genai
 export GEMINI_API_KEY="paste-your-key-here"
 python -m streamlit run mini_redis_ui.py
 Key:    set the GEMINI_API_KEY environment variable (never paste it into code)
