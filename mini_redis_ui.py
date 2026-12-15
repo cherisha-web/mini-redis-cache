@@ -16,7 +16,7 @@ import streamlit as st
 
 import redis_checks as rc
 
-MODEL = "gemini-2.5-flash"
+MODEL = "gemini-3.5-flash-lite"
 ss = st.session_state
 for key, default in [("srv", None), ("rows", None), ("compile_error", None),
                      ("review", None), ("decisions", {}), ("notes", {})]:
