@@ -8,7 +8,7 @@ Needs:  python -m pip install streamlit pandas google-genai
 Key:    set the GEMINI_API_KEY environment variable (only the "Ask AI" button needs it)
 Run it on Linux / WSL / Codespaces (the server uses Linux socket headers).
 """
-import difflib, json, os, re, shutil
+import difflib, html, json, os, re, shutil
 from pathlib import Path
 
 import pandas as pd
@@ -16,7 +16,7 @@ import streamlit as st
 
 import redis_checks as rc
 
-MODEL = "gemini-3.5-flash-lite"
+MODEL = "gemini-2.5-flash"
 ss = st.session_state
 for key, default in [("srv", None), ("rows", None), ("compile_error", None),
                      ("review", None), ("decisions", {}), ("notes", {})]:
@@ -91,6 +91,10 @@ TEST REPORT:
 Explain each distinct problem to a beginner in plain words. Reply with ONLY JSON, no markdown:
 {{"summary": "one or two sentences",
   "findings": [{{"title": "short title",
+                 "severity": "Critical" | "High" | "Medium" | "Low",
+                 "confidence": "High" | "Medium" | "Low",
+                 "problem_summary": "the problem in 1-2 short lines a non-technical manager can understand",
+                 "fix_summary": "the recommended fix in 1-2 short lines a non-technical manager can understand",
                  "test": "failing test name or 'compile'",
                  "cause_in": "server" | "test" | "unclear",
                  "explanation": "what is wrong and why the test failed",
@@ -101,7 +105,11 @@ Explain each distinct problem to a beginner in plain words. Reply with ONLY JSON
 Rules: only propose a code change when cause_in is "server" and you are confident; otherwise leave
 old_code and new_code empty. Tests in the group 'test-code' are bugs in the TEST, not the server.
 Network problems where the service was unreachable are not code bugs. Keep each change as small as
-possible. Never invent problems."""
+possible. Never invent problems.
+Severity is the real-world impact: Critical = crash, data loss or security hole; High = a core feature
+is wrong; Medium = wrong only in edge cases; Low = minor. Confidence is how sure you are that BOTH the
+diagnosis and the fix are correct; use Low when you cannot see enough of the code or the cause may be
+in the test."""
     resp = client.models.generate_content(model=MODEL, contents=prompt)
     text = re.sub(r"^```(?:json)?\s*|\s*```$", "", resp.text.strip())
     return json.loads(text)
@@ -126,6 +134,26 @@ def apply_fix(finding):
         shutil.copy(server_path, backup)          # keep the original untouched
     server_path.write_text(source.replace(old, new), encoding="utf-8")
     return True, f"Applied. The original is saved as {backup.name}. Re-run the tests to check."
+
+
+SEV_RANK = {"Critical": 0, "High": 1, "Medium": 2, "Low": 3}
+SEV_COLORS = {"Critical": "#f5a3a3", "High": "#f8c291", "Medium": "#fbe9a0", "Low": "#bfe3c0"}
+CONF_COLORS = {"High": "#a9c7f0", "Medium": "#d3e0f5", "Low": "#eceff1"}
+
+
+def norm(value):
+    return (value or "Unknown").strip().capitalize()
+
+
+def badge(label, value, colors):
+    bg = colors.get(value, "#e0e0e0")
+    return (f"<span style='background:{bg};color:#000;padding:4px 12px;border-radius:12px;"
+            f"font-weight:700'>{label}: {html.escape(value)}</span>")
+
+
+def color_cells(col):
+    table = SEV_COLORS if col.name == "Severity" else CONF_COLORS
+    return [f"background-color: {table.get(v, '#e0e0e0')}; color: black; font-weight: bold" for v in col]
 
 
 # ---------------------------------------------------------------- page ---
@@ -235,7 +263,7 @@ with tab_tests:
 
         def shade(row):
             color = "#d4edda" if row["type"] in ("pass", "input") else "#f8d7da"
-            return [f"background-color: {color}"] * len(row)
+            return [f"background-color: {color}; color: black"] * len(row)
 
         st.dataframe(table.style.apply(shade, axis=1))
         bad = df[df["status"] != "pass"][["test", "run", "input", "expected", "actual", "error"]]
@@ -275,38 +303,57 @@ with tab_ai:
         if review:
             st.write(review.get("summary", ""))
             source = read_source()
-            for i, f in enumerate(review.get("findings", [])):
+            findings = review.get("findings", [])
+            order = sorted(range(len(findings)), key=lambda i: SEV_RANK.get(norm(findings[i].get("severity")), 9))
+
+            # Decision view: only severity and confidence are colored
+            if findings:
+                overview = pd.DataFrame([{"#": i + 1, "Problem": findings[i].get("title", ""),
+                                          "Severity": norm(findings[i].get("severity")),
+                                          "Confidence": norm(findings[i].get("confidence"))} for i in order])
+                st.dataframe(overview.style.apply(color_cells, subset=["Severity", "Confidence"]),
+                             hide_index=True)
+
+            for i in order:
+                f = findings[i]
+                sev, conf = norm(f.get("severity")), norm(f.get("confidence"))
                 with st.container(border=True):
                     st.subheader(f"{i + 1}. {f.get('title', 'Problem')}")
-                    st.caption(f"Test: {f.get('test')} | Cause found in: {f.get('cause_in')}")
-                    st.write(f.get("explanation", ""))
+                    st.markdown(badge("Severity", sev, SEV_COLORS) + "&nbsp;&nbsp;" +
+                                badge("Confidence", conf, CONF_COLORS), unsafe_allow_html=True)
+                    st.write(f"**Problem:** {f.get('problem_summary') or f.get('explanation', '')}")
+                    st.write(f"**Recommended fix:** {f.get('fix_summary') or 'See technical details.'}")
 
-                    start, end = locate(source, f)
-                    if start:
-                        st.markdown(f"**Where:** lines {start} to {end}")
-                        st.code(numbered(source, max(start - 3, 1), end + 3), language=None)
+                    with st.expander("Technical details and actions"):
+                        st.caption(f"Test: {f.get('test')} | Cause found in: {f.get('cause_in')}")
+                        st.write(f.get("explanation", ""))
 
-                    old, new = f.get("old_code", ""), f.get("new_code", "")
-                    if f.get("cause_in") == "server" and old and new:
-                        diff = "\n".join(difflib.unified_diff(old.splitlines(), new.splitlines(),
-                                                              "current", "proposed", lineterm=""))
-                        st.markdown("**Proposed change:**")
-                        st.code(diff, language="diff")
-                        decision = ss.decisions.get(i)
-                        if decision is None:
-                            a, b, _ = st.columns([1, 1, 4])
-                            if a.button("Apply fix", key=f"apply{i}"):
-                                ok, msg = apply_fix(f)
-                                ss.decisions[i], ss.notes[i] = ("applied" if ok else None), msg
-                                st.rerun()
-                            if b.button("Skip", key=f"skip{i}"):
-                                ss.decisions[i] = "skipped"
-                                st.rerun()
-                            if ss.notes.get(i):
-                                st.warning(ss.notes[i])
-                        elif decision == "applied":
-                            st.success(ss.notes.get(i, "Applied."))
+                        start, end = locate(source, f)
+                        if start:
+                            st.markdown(f"**Where:** lines {start} to {end}")
+                            st.code(numbered(source, max(start - 3, 1), end + 3), language=None)
+
+                        old, new = f.get("old_code", ""), f.get("new_code", "")
+                        if f.get("cause_in") == "server" and old and new:
+                            diff = "\n".join(difflib.unified_diff(old.splitlines(), new.splitlines(),
+                                                                  "current", "proposed", lineterm=""))
+                            st.markdown("**Proposed change:**")
+                            st.code(diff, language="diff")
+                            decision = ss.decisions.get(i)
+                            if decision is None:
+                                a, b, _ = st.columns([1, 1, 4])
+                                if a.button("Apply fix", key=f"apply{i}"):
+                                    ok, msg = apply_fix(f)
+                                    ss.decisions[i], ss.notes[i] = ("applied" if ok else None), msg
+                                    st.rerun()
+                                if b.button("Skip", key=f"skip{i}"):
+                                    ss.decisions[i] = "skipped"
+                                    st.rerun()
+                                if ss.notes.get(i):
+                                    st.warning(ss.notes[i])
+                            elif decision == "applied":
+                                st.success(ss.notes.get(i, "Applied."))
+                            else:
+                                st.info("Skipped. No changes made.")
                         else:
-                            st.info("Skipped. No changes made.")
-                    else:
-                        st.info("No code change proposed (the problem is not clearly in the server code).")
+                            st.info("No code change proposed (the problem is not clearly in the server code).")
