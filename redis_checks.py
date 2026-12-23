@@ -183,6 +183,8 @@ class Server:
     def __init__(self):
         self.dir = tempfile.mkdtemp(prefix="miniredis_")
         self.proc = None
+        self.log_path = os.path.join(self.dir, "server.log")   # the server's own output / crash messages
+        self._log = None
 
     def alive(self):
         return self.proc is not None and self.proc.poll() is None
@@ -191,8 +193,10 @@ class Server:
         if port_open():
             raise RuntimeError(f"port {CFG['port']} is already in use (is another server still running?)")
         for _ in range(10):
+            if self._log is None or self._log.closed:
+                self._log = open(self.log_path, "ab")
             self.proc = subprocess.Popen(CFG["launch"], cwd=self.dir,
-                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                         stdout=self._log, stderr=subprocess.STDOUT)
             for _ in range(30):                      # poll until the port accepts (not a fixed sleep)
                 if self.proc.poll() is not None:
                     break
@@ -212,8 +216,19 @@ class Server:
         self.kill9()
         self.start()
 
+    def tail_log(self, n=600):
+        try:
+            if self._log and not self._log.closed:
+                self._log.flush()
+            with open(self.log_path, "rb") as f:
+                return f.read()[-n:].decode(errors="replace")
+        except OSError:
+            return ""
+
     def cleanup(self):
         self.kill9()
+        if self._log and not self._log.closed:
+            self._log.close()
         shutil.rmtree(self.dir, ignore_errors=True)
 
 
@@ -441,7 +456,7 @@ CATEGORIES = ["input", "functional", "concurrency", "network", "kill", "test-cod
 def run_once(meta, run_no, inject_outage=False):
     srv = Server()
     row = dict(test=meta["name"], category=meta["category"], run=run_no, input="", expected="",
-               actual="", status="", error="", timestamp=datetime.now().isoformat(timespec="seconds"))
+               actual="", status="", error="", server_log="", timestamp=datetime.now().isoformat(timespec="seconds"))
     try:
         srv.start()
         if inject_outage:
@@ -458,6 +473,11 @@ def run_once(meta, run_no, inject_outage=False):
     except Exception as e:
         row.update(status="fail", error=repr(e))
     finally:
+        if row["status"] != "pass":                  # keep the server's own messages as evidence
+            row["server_log"] = srv.tail_log()
+            code = srv.proc.returncode if srv.proc is not None else None
+            if code not in (None, 0, -9):            # -9 is our own kill; -11 means a segmentation fault
+                row["server_log"] += f"\n[server exited with code {code}]"
         srv.cleanup()
     return row
 
