@@ -16,7 +16,7 @@ import streamlit as st
 
 import redis_checks as rc
 
-MODEL = "gemini-3.5-flash-lite"
+MODEL = "gemini-2.5-flash"
 ss = st.session_state
 for key, default in [("srv", None), ("rows", None), ("compile_error", None),
                      ("review", None), ("decisions", {}), ("notes", {})]:
@@ -61,18 +61,21 @@ def numbered(src, start=1, end=None):
     return "\n".join(f"{n:4d} | {lines[n - 1]}" for n in range(max(start, 1), min(end, len(lines)) + 1))
 
 
-def failure_text(summary, df):
+def failure_text(summary, df, names):
     if ss.compile_error:
         return "COMPILE ERROR:\n" + ss.compile_error[-4000:]
-    lines = ["TEST SUMMARY (test | group | pass/fail/not_executed | label):"]
-    for s in summary:
-        if s["kind"] not in ("pass", "input"):
-            lines.append(f"{s['test']} | {s['category']} | {s['passed']}/{s['failed']}/{s['not_executed']} | {s['result']}")
-    bad = df[df["status"] != "pass"]
+    lines = ["FAILING TESTS (every one must be explained by a finding): " + ", ".join(names), "",
+             "TEST SUMMARY (test | group | pass/fail/not_executed | label):"]
+    for s_ in summary:
+        if s_["test"] in names:
+            lines.append(f"{s_['test']} | {s_['category']} | {s_['passed']}/{s_['failed']}/"
+                         f"{s_['not_executed']} | {s_['result']}")
+    bad = df[(df["status"] != "pass") & df["test"].isin(names)]
     for name, g in bad.groupby("test", sort=False):
         r = g.iloc[0]
         lines.append(f"DETAIL {name}: input={r['input']!r}; expected={r['expected']!r}; "
-                     f"actual={r['actual']!r}; error={r['error']!r}")
+                     f"actual={r['actual']!r}; error={r['error']!r}; "
+                     f"server_output={r.get('server_log', '')!r}")
     return "\n".join(lines)
 
 
@@ -91,6 +94,7 @@ TEST REPORT:
 Explain each distinct problem to a beginner in plain words. Reply with ONLY JSON, no markdown:
 {{"summary": "one or two sentences",
   "findings": [{{"title": "short title",
+                 "tests": ["names of the failing tests this problem explains; [] if it explains none"],
                  "severity": "Critical" | "High" | "Medium" | "Low",
                  "confidence": "High" | "Medium" | "Low",
                  "problem_summary": "the problem in 1-2 short lines a non-technical manager can understand",
@@ -106,6 +110,11 @@ Rules: only propose a code change when cause_in is "server" and you are confiden
 old_code and new_code empty. Tests in the group 'test-code' are bugs in the TEST, not the server.
 Network problems where the service was unreachable are not code bugs. Keep each change as small as
 possible. Never invent problems.
+COVERAGE: every test named under FAILING TESTS must appear in the "tests" list of exactly one finding.
+If you cannot find the cause of a test, still write a finding for it with cause_in "unclear",
+confidence Low, and say what to check next. Problems you notice that NO failing test shows go in
+separate findings with "tests": [] (at most 3, only if real). Use the server_output of each failing
+test as evidence (crash messages, exit codes) before guessing.
 Severity is the real-world impact: Critical = crash, data loss or security hole; High = a core feature
 is wrong; Medium = wrong only in edge cases; Low = minor. Confidence is how sure you are that BOTH the
 diagnosis and the fix are correct; use Low when you cannot see enough of the code or the cause may be
@@ -154,6 +163,60 @@ def badge(label, value, colors):
 def color_cells(col):
     table = SEV_COLORS if col.name == "Severity" else CONF_COLORS
     return [f"background-color: {table.get(v, '#e0e0e0')}; color: black; font-weight: bold" for v in col]
+
+
+def tests_of(f, failing):
+    t = f.get("tests") or []
+    if isinstance(t, str):
+        t = [t]
+    return [x for x in t if x in failing]
+
+
+def covered_tests(review, failing):
+    return {t for f in review.get("findings", []) for t in tests_of(f, failing)}
+
+
+def render_finding(i, n, f, source):
+    sev, conf = norm(f.get("severity")), norm(f.get("confidence"))
+    with st.container(border=True):
+        st.subheader(f"{n}. {f.get('title', 'Problem')}")
+        st.markdown(badge("Severity", sev, SEV_COLORS) + "&nbsp;&nbsp;" +
+                    badge("Confidence", conf, CONF_COLORS), unsafe_allow_html=True)
+        st.write(f"**Problem:** {f.get('problem_summary') or f.get('explanation', '')}")
+        st.write(f"**Recommended fix:** {f.get('fix_summary') or 'See technical details.'}")
+
+        with st.expander("Technical details and actions"):
+            st.caption(f"Tests: {', '.join(f.get('tests') or []) or 'none'} | Cause found in: {f.get('cause_in')}")
+            st.write(f.get("explanation", ""))
+            start, end = locate(source, f)
+            if start:
+                st.markdown(f"**Where:** lines {start} to {end}")
+                st.code(numbered(source, max(start - 3, 1), end + 3), language=None)
+
+            old, new = f.get("old_code", ""), f.get("new_code", "")
+            if f.get("cause_in") == "server" and old and new:
+                diff = "\n".join(difflib.unified_diff(old.splitlines(), new.splitlines(),
+                                                      "current", "proposed", lineterm=""))
+                st.markdown("**Proposed change:**")
+                st.code(diff, language="diff")
+                decision = ss.decisions.get(i)
+                if decision is None:
+                    a, b, _ = st.columns([1, 1, 4])
+                    if a.button("Apply fix", key=f"apply{i}"):
+                        ok, msg = apply_fix(f)
+                        ss.decisions[i], ss.notes[i] = ("applied" if ok else None), msg
+                        st.rerun()
+                    if b.button("Skip", key=f"skip{i}"):
+                        ss.decisions[i] = "skipped"
+                        st.rerun()
+                    if ss.notes.get(i):
+                        st.warning(ss.notes[i])
+                elif decision == "applied":
+                    st.success(ss.notes.get(i, "Applied."))
+                else:
+                    st.info("Skipped. No changes made.")
+            else:
+                st.info("No code change proposed (the problem is not clearly in the server code).")
 
 
 # ---------------------------------------------------------------- page ---
@@ -282,10 +345,11 @@ with tab_code:
 
 # ---------------------------------------------------------- 4. AI tab ---
 with tab_ai:
-    has_problem = bool(ss.compile_error) or bool(summary and any(s["kind"] not in ("pass", "input") for s in summary))
+    failing = (["compile"] if ss.compile_error else
+               [x["test"] for x in (summary or []) if x["kind"] not in ("pass", "input")])
     if not ss.compile_error and not summary:
         st.info("Run the tests first.")
-    elif not has_problem:
+    elif not failing:
         st.success("Nothing to review: every test passed or rejected bad input correctly.")
     else:
         if st.button("Ask AI to explain the problems"):
@@ -294,8 +358,13 @@ with tab_ai:
             else:
                 with st.spinner("AI is reading the code and the test report..."):
                     try:
-                        ss.review = ask_ai(read_source(), failure_text(summary or [], df if df is not None else pd.DataFrame(columns=["test", "status"])))
-                        ss.decisions, ss.notes = {}, {}
+                        frame = df if df is not None else pd.DataFrame(columns=["test", "status"])
+                        review = ask_ai(read_source(), failure_text(summary or [], frame, failing))
+                        missing = [t for t in failing if t not in covered_tests(review, failing)]
+                        if missing:                      # second pass only for the tests it skipped
+                            more = ask_ai(read_source(), failure_text(summary or [], frame, missing))
+                            review["findings"] = review.get("findings", []) + more.get("findings", [])
+                        ss.review, ss.decisions, ss.notes = review, {}, {}
                     except Exception as e:
                         st.error(f"AI request failed: {e}")
 
@@ -304,56 +373,43 @@ with tab_ai:
             st.write(review.get("summary", ""))
             source = read_source()
             findings = review.get("findings", [])
-            order = sorted(range(len(findings)), key=lambda i: SEV_RANK.get(norm(findings[i].get("severity")), 9))
+            rank = lambda i: SEV_RANK.get(norm(findings[i].get("severity")), 9)
+            linked = sorted([i for i, f in enumerate(findings) if tests_of(f, failing)], key=rank)
+            extra = sorted([i for i, f in enumerate(findings) if not tests_of(f, failing)], key=rank)
+            num = {i: n + 1 for n, i in enumerate(linked + extra)}      # display numbers
 
-            # Decision view: only severity and confidence are colored
+            # 1. coverage: every failing test and the finding that explains it
+            owner = {}
+            for i in linked:
+                for t in tests_of(findings[i], failing):
+                    owner.setdefault(t, num[i])
+            labels = {x["test"]: x["result"] for x in (summary or [])}
+            st.subheader("Failing tests and who explains them")
+            st.dataframe(pd.DataFrame([{"Failing test": t, "What the test run showed": labels.get(t, "compile error"),
+                                        "Explained by finding #": owner.get(t, "NOT ADDRESSED")} for t in failing]),
+                         hide_index=True)
+            unexplained = [t for t in failing if t not in owner]
+            if unexplained:
+                st.warning("The AI did not explain: " + ", ".join(unexplained) +
+                           ". Press 'Ask AI' again, or look at these tests by hand.")
+
+            # 2. decision view: only severity and confidence are colored
             if findings:
-                overview = pd.DataFrame([{"#": i + 1, "Problem": findings[i].get("title", ""),
+                overview = pd.DataFrame([{"#": num[i], "Tests": ", ".join(tests_of(findings[i], failing)) or "none (extra)",
+                                          "Problem": findings[i].get("title", ""),
                                           "Severity": norm(findings[i].get("severity")),
-                                          "Confidence": norm(findings[i].get("confidence"))} for i in order])
+                                          "Confidence": norm(findings[i].get("confidence"))} for i in linked + extra])
+                st.subheader("Decision view")
                 st.dataframe(overview.style.apply(color_cells, subset=["Severity", "Confidence"]),
                              hide_index=True)
 
-            for i in order:
-                f = findings[i]
-                sev, conf = norm(f.get("severity")), norm(f.get("confidence"))
-                with st.container(border=True):
-                    st.subheader(f"{i + 1}. {f.get('title', 'Problem')}")
-                    st.markdown(badge("Severity", sev, SEV_COLORS) + "&nbsp;&nbsp;" +
-                                badge("Confidence", conf, CONF_COLORS), unsafe_allow_html=True)
-                    st.write(f"**Problem:** {f.get('problem_summary') or f.get('explanation', '')}")
-                    st.write(f"**Recommended fix:** {f.get('fix_summary') or 'See technical details.'}")
-
-                    with st.expander("Technical details and actions"):
-                        st.caption(f"Test: {f.get('test')} | Cause found in: {f.get('cause_in')}")
-                        st.write(f.get("explanation", ""))
-
-                        start, end = locate(source, f)
-                        if start:
-                            st.markdown(f"**Where:** lines {start} to {end}")
-                            st.code(numbered(source, max(start - 3, 1), end + 3), language=None)
-
-                        old, new = f.get("old_code", ""), f.get("new_code", "")
-                        if f.get("cause_in") == "server" and old and new:
-                            diff = "\n".join(difflib.unified_diff(old.splitlines(), new.splitlines(),
-                                                                  "current", "proposed", lineterm=""))
-                            st.markdown("**Proposed change:**")
-                            st.code(diff, language="diff")
-                            decision = ss.decisions.get(i)
-                            if decision is None:
-                                a, b, _ = st.columns([1, 1, 4])
-                                if a.button("Apply fix", key=f"apply{i}"):
-                                    ok, msg = apply_fix(f)
-                                    ss.decisions[i], ss.notes[i] = ("applied" if ok else None), msg
-                                    st.rerun()
-                                if b.button("Skip", key=f"skip{i}"):
-                                    ss.decisions[i] = "skipped"
-                                    st.rerun()
-                                if ss.notes.get(i):
-                                    st.warning(ss.notes[i])
-                            elif decision == "applied":
-                                st.success(ss.notes.get(i, "Applied."))
-                            else:
-                                st.info("Skipped. No changes made.")
-                        else:
-                            st.info("No code change proposed (the problem is not clearly in the server code).")
+            # 3. details, in the same order
+            if linked:
+                st.subheader("Issues behind the failing tests")
+                for i in linked:
+                    render_finding(i, num[i], findings[i], source)
+            if extra:
+                st.subheader("Other issues the AI noticed")
+                st.caption("No failing test shows these. Treat them as optional.")
+                for i in extra:
+                    render_finding(i, num[i], findings[i], source)
