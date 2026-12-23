@@ -15,6 +15,7 @@ import pandas as pd
 import streamlit as st
 
 import redis_checks as rc
+
 MODEL = "gemini-3.5-flash-lite"
 ss = st.session_state
 for key, default in [("srv", None), ("rows", None), ("compile_error", None),
@@ -80,6 +81,7 @@ def failure_text(summary, df, names):
 
 def ask_ai(source, report_text):
     from google import genai
+    from google.genai import types
     client = genai.Client()                      # reads GEMINI_API_KEY
     prompt = f"""You are reviewing a C++ Mini-Redis server (an LRU cache with RESP input, a mutex, and
 append-only-file persistence) after its tests ran.
@@ -109,6 +111,7 @@ Rules: only propose a code change when cause_in is "server" and you are confiden
 old_code and new_code empty. Tests in the group 'test-code' are bugs in the TEST, not the server.
 Network problems where the service was unreachable are not code bugs. Keep each change as small as
 possible. Never invent problems.
+JSON: escape every double quote and newline inside a string value as \\" and \\n.
 COVERAGE: every test named under FAILING TESTS must appear in the "tests" list of exactly one finding.
 If you cannot find the cause of a test, still write a finding for it with cause_in "unclear",
 confidence Low, and say what to check next. Problems you notice that NO failing test shows go in
@@ -118,9 +121,16 @@ Severity is the real-world impact: Critical = crash, data loss or security hole;
 is wrong; Medium = wrong only in edge cases; Low = minor. Confidence is how sure you are that BOTH the
 diagnosis and the fix are correct; use Low when you cannot see enough of the code or the cause may be
 in the test."""
-    resp = client.models.generate_content(model=MODEL, contents=prompt)
-    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", resp.text.strip())
-    return json.loads(text)
+    config = types.GenerateContentConfig(response_mime_type="application/json", temperature=0.2)
+    last_error = None
+    for _ in range(3):                           # the model occasionally breaks the JSON: ask again
+        resp = client.models.generate_content(model=MODEL, contents=prompt, config=config)
+        text = re.sub(r"^```(?:json)?\s*|\s*```$", "", (resp.text or "").strip())
+        try:
+            return json.loads(text, strict=False)
+        except json.JSONDecodeError as e:
+            last_error = e
+    raise ValueError(f"the AI returned broken JSON 3 times ({last_error}). Press the button again.")
 
 
 def locate(source, finding):
